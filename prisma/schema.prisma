@@ -1,0 +1,445 @@
+// PolicyPull - Prisma Schema
+// PostgreSQL + AES-256 field-level encryption for PII
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── Enums ────────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  SUPER_ADMIN
+  AGENCY_ADMIN
+  AGENT
+  STAFF
+}
+
+enum CaseStatus {
+  INTAKE
+  DOCUMENTS_PENDING
+  READY_FOR_REVIEW
+  AGENT_APPROVED
+  SUBMITTED
+  COMPLETE
+  REJECTED
+  ON_HOLD
+}
+
+enum DocumentType {
+  POLICY_STATEMENT
+  VOIDED_CHECK
+  AUTH_FORM
+  SURRENDER_FORM
+  ID_DOCUMENT
+  BENEFICIARY_FORM
+  OTHER
+}
+
+enum DocumentStatus {
+  UPLOADING
+  PROCESSING
+  OCR_PENDING
+  OCR_COMPLETE
+  VERIFIED
+  REJECTED
+}
+
+enum FormStatus {
+  DRAFT
+  PENDING_REVIEW
+  APPROVED
+  SUBMITTED
+  REJECTED
+}
+
+enum AuditAction {
+  CREATE
+  READ
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  UPLOAD
+  DOWNLOAD
+  APPROVE
+  REJECT
+  SUBMIT
+  EXPORT
+  INVITE
+  MFA_ENROLLED
+  MFA_CHALLENGED
+  SESSION_EXPIRED
+  PERMISSION_DENIED
+}
+
+enum FieldType {
+  TEXT
+  DATE
+  SSN
+  PHONE
+  CURRENCY
+  CHECKBOX
+  SIGNATURE
+  INITIALS
+  IMAGE
+}
+
+enum PdfType {
+  INTERACTIVE  // AcroForm — has fillable fields with names
+  FLAT         // Scanned or flattened — requires coordinate-based overlay
+}
+
+enum NotificationType {
+  DOCUMENT_MISSING
+  FORM_READY
+  CASE_APPROVED
+  CASE_REJECTED
+  CASE_SUBMITTED
+  USER_INVITED
+  REVIEW_REQUIRED
+}
+
+// ─── Core Entities ────────────────────────────────────────────────────────────
+
+model Agency {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  logoUrl     String?
+  phone       String?
+  address     String?
+  city        String?
+  state       String?
+  zip         String?
+  npn         String?  // National Producer Number
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  users         User[]
+  cases         Case[]
+  clients       Client[]
+  carrierForms  CarrierForm[]
+  auditLogs     AuditLog[]
+  notifications Notification[]
+
+  @@map("agencies")
+}
+
+model User {
+  id            String   @id @default(cuid())
+  auth0Id       String   @unique
+  email         String
+  firstName     String
+  lastName      String
+  role          UserRole @default(AGENT)
+  npn           String?
+  phone         String?
+  avatarUrl     String?
+  isActive      Boolean  @default(true)
+  mfaEnrolled   Boolean  @default(false)
+  lastLoginAt   DateTime?
+  invitedById   String?
+  agencyId      String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  agency        Agency        @relation(fields: [agencyId], references: [id])
+  invitedBy     User?         @relation("UserInvites", fields: [invitedById], references: [id])
+  invitedUsers  User[]        @relation("UserInvites")
+  cases         Case[]        @relation("CaseAgent")
+  assignedCases Case[]        @relation("CaseAssigned")
+  notes         CaseNote[]
+  auditLogs     AuditLog[]
+  notifications Notification[]
+  formApprovals FormSubmission[]
+
+  @@unique([email, agencyId])
+  @@map("users")
+}
+
+model Client {
+  id                String   @id @default(cuid())
+  agencyId          String
+
+  // Stored encrypted via AES-256-GCM
+  firstName         String
+  lastName          String
+  dobEncrypted      String   // Date of birth
+  ssnEncrypted      String?  // Full SSN
+  ssnLast4          String?  // Last 4 digits (not encrypted, used for display)
+  email             String?
+  phone             String?
+  addressLine1      String?
+  addressLine2      String?
+  city              String?
+  state             String?
+  zip               String?
+
+  // Banking (encrypted)
+  bankNameEncrypted    String?
+  bankRoutingEncrypted String?
+  bankAccountEncrypted String?
+  bankAccountType      String? // checking / savings
+
+  // Beneficiary info (may have multiple, stored as JSON)
+  beneficiariesJson    String? // JSON array, encrypted
+
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  agency  Agency  @relation(fields: [agencyId], references: [id])
+  cases   Case[]
+
+  @@map("clients")
+}
+
+model Carrier {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  logoUrl     String?
+  phone       String?
+  faxNumber   String?
+  address     String?
+  city        String?
+  state       String?
+  zip         String?
+  website     String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  forms       CarrierForm[]
+  cases       Case[]
+
+  @@map("carriers")
+}
+
+model CarrierForm {
+  id              String   @id @default(cuid())
+  carrierId       String
+  agencyId        String?  // null = global template; set = agency-specific override
+  name            String
+  description     String?
+  version         String   @default("1.0")
+  isActive        Boolean  @default(true)
+
+  // PDF template storage
+  pdfType         PdfType  @default(FLAT)
+  pdfTemplateS3Key String? // S3 key for the blank carrier PDF template
+  pdfPageCount     Int     @default(1)
+
+  // Field definitions (JSON array of TemplateFieldDefinition)
+  // For FLAT PDFs: includes x, y, width, height (PDF coordinate space)
+  // For INTERACTIVE PDFs: includes acroFieldName
+  templateJson    String   @default("[]")
+
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  carrier     Carrier  @relation(fields: [carrierId], references: [id])
+  agency      Agency?  @relation(fields: [agencyId], references: [id])
+  submissions FormSubmission[]
+
+  @@map("carrier_forms")
+}
+
+// FormSubmission now stores the filled field values + signature data
+// formDataJson: { [fieldId]: filledValue }
+// signatureDataUrl: base64 PNG of client signature
+
+// ─── Case Management ──────────────────────────────────────────────────────────
+
+model Case {
+  id               String     @id @default(cuid())
+  caseNumber       String     @unique // e.g. "PP-2024-00042"
+  agencyId         String
+  clientId         String
+  agentId          String
+  assignedToId     String?
+  carrierId        String?    // Existing/outgoing carrier
+
+  status           CaseStatus @default(INTAKE)
+  priority         Int        @default(0) // 0=normal, 1=high, 2=urgent
+
+  // Policy info
+  existingPolicyNumber   String?
+  existingPolicyType     String?
+  existingPolicyAmount   String?
+  newPolicyNumber        String?
+  newCarrierName         String?
+
+  // Dates
+  effectiveDate    DateTime?
+  submittedAt      DateTime?
+  completedAt      DateTime?
+  dueDate          DateTime?
+
+  // Internal
+  internalNotes    String?
+  rejectionReason  String?
+
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  agency           Agency           @relation(fields: [agencyId], references: [id])
+  client           Client           @relation(fields: [clientId], references: [id])
+  agent            User             @relation("CaseAgent", fields: [agentId], references: [id])
+  assignedTo       User?            @relation("CaseAssigned", fields: [assignedToId], references: [id])
+  carrier          Carrier?         @relation(fields: [carrierId], references: [id])
+  documents        Document[]
+  formSubmissions  FormSubmission[]
+  notes            CaseNote[]
+  events           CaseEvent[]
+  notifications    Notification[]
+
+  @@map("cases")
+}
+
+model Document {
+  id            String         @id @default(cuid())
+  caseId        String
+  type          DocumentType
+  status        DocumentStatus @default(UPLOADING)
+  fileName      String
+  fileSize      Int
+  mimeType      String
+  s3Key         String         @unique
+  s3Bucket      String
+
+  // OCR results (stored as JSON)
+  ocrDataJson   String?
+  ocrConfidence Float?
+
+  uploadedById  String?
+  verifiedById  String?
+  verifiedAt    DateTime?
+  isDeleted     Boolean   @default(false)
+  deletedAt     DateTime?
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  case          Case      @relation(fields: [caseId], references: [id])
+
+  @@map("documents")
+}
+
+model FormSubmission {
+  id              String     @id @default(cuid())
+  caseId          String
+  carrierFormId   String
+  status          FormStatus @default(DRAFT)
+
+  // Filled form data (JSON, may contain PII — store encrypted reference)
+  formDataJson    String?    // field key → value map
+  filledPdfS3Key  String?    // S3 key for the generated filled PDF
+
+  // Client signature (base64 PNG data URL — embedded into PDF)
+  signatureDataUrl String?
+  signedAt         DateTime?
+
+  // Fax tracking
+  faxId            String?   // Provider-assigned fax job ID for status polling
+  faxedAt          DateTime?
+  faxNumber        String?
+  faxStatus        String?   // queued, sending, sent, failed
+
+  // Review chain
+  approvedById    String?
+  approvedAt      DateTime?
+  submittedAt     DateTime?
+  rejectedReason  String?
+
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  case            Case       @relation(fields: [caseId], references: [id])
+  carrierForm     CarrierForm @relation(fields: [carrierFormId], references: [id])
+  approvedBy      User?      @relation(fields: [approvedById], references: [id])
+
+  @@map("form_submissions")
+}
+
+// ─── Collaboration & Audit ────────────────────────────────────────────────────
+
+model CaseNote {
+  id          String   @id @default(cuid())
+  caseId      String
+  authorId    String
+  content     String
+  isInternal  Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  case    Case @relation(fields: [caseId], references: [id])
+  author  User @relation(fields: [authorId], references: [id])
+
+  @@map("case_notes")
+}
+
+model CaseEvent {
+  id          String   @id @default(cuid())
+  caseId      String
+  actorId     String?
+  eventType   String   // "status_change", "document_uploaded", "form_approved", etc.
+  title       String
+  description String?
+  metadata    String?  // JSON
+  createdAt   DateTime @default(now())
+
+  case Case @relation(fields: [caseId], references: [id])
+
+  @@map("case_events")
+}
+
+model AuditLog {
+  id          String      @id @default(cuid())
+  agencyId    String?
+  userId      String?
+  action      AuditAction
+  entityType  String      // "case", "client", "document", etc.
+  entityId    String?
+  changes     String?     // JSON diff (sensitive fields hashed)
+  ipAddress   String?
+  userAgent   String?
+  sessionId   String?
+  success     Boolean     @default(true)
+  errorMsg    String?
+  createdAt   DateTime    @default(now())
+
+  agency  Agency? @relation(fields: [agencyId], references: [id])
+  user    User?   @relation(fields: [userId], references: [id])
+
+  @@index([agencyId, createdAt])
+  @@index([userId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}
+
+model Notification {
+  id          String           @id @default(cuid())
+  userId      String
+  agencyId    String
+  caseId      String?
+  type        NotificationType
+  title       String
+  message     String
+  isRead      Boolean          @default(false)
+  readAt      DateTime?
+  createdAt   DateTime         @default(now())
+
+  user    User   @relation(fields: [userId], references: [id])
+  agency  Agency @relation(fields: [agencyId], references: [id])
+  case    Case?  @relation(fields: [caseId], references: [id])
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
